@@ -1,0 +1,169 @@
+import os
+import tempfile
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from GenZ.memory_trace import MemoryTraceGenerator, TraceConfig
+
+MiB = 1 << 20
+
+
+def _row(name, op, dim, a, w, o, lat=0.001, comp=0.0005):
+    return {"Layer Name": name, "Op Type": op, "Dimension": dim, "Latency (msec)": lat,
+            "Compute time (msec)": comp, "Input_a (MB)": a / MiB, "Input_w (MB)": w / MiB, "Output (MB)": o / MiB}
+
+
+def toy_decode_df(layers=2, B=2, Hkv=2, N=64, D=8, bpe=2):
+    """A tiny decode step: QKV GEMM, Logit/Attend Pre+Suf over a cached context of N tokens."""
+    kv = B * Hkv * N * D * bpe
+    rows = [_row("Repeat", "Repeat", layers, 0, 0, 0, 0, 0),
+            _row("QKV", "GEMM", [((B, 1, 64), (96, 64), (B, 1, 96))], B * 64 * bpe, 96 * 64 * bpe, B * 96 * bpe),
+            _row("Logit Pre", "Logit", ((B, 4, 1, D), (B, Hkv, N, D), (B, 4, 1, N)), 1024, kv, 1024),
+            _row("Logit Suf", "Logit", ((B, 4, 1, D), (B, Hkv, 0, D), (B, 4, 1, 0)), 1024, 0, 0),
+            _row("Attend Pre", "Attend", ((B, 4, 1, N), (B, Hkv, N, D), (B, 4, 1, D)), 1024, kv, 1024),
+            _row("Attend Suf", "Attend", ((B, 4, 1, 0), (B, Hkv, 0, D), (B, 4, 1, D)), 0, 0, 1024),
+            _row("End Repeat", "EndRepeat", layers, 0, 0, 0, 0, 0)]
+    return pd.DataFrame(rows), kv
+
+
+def test_unroll_and_layers():
+    df, _ = toy_decode_df(layers=4)
+    assert len(MemoryTraceGenerator(df).ops) == 4 * 5
+    g = MemoryTraceGenerator(df, TraceConfig(layers=1))
+    assert len(g.ops) == 5 and g.scale_factor == 4
+
+
+def test_kv_read_and_append():
+    df, kv = toy_decode_df()
+    s = MemoryTraceGenerator(df, TraceConfig(include_activations=False)).summary()
+    pre = s[s.name == "Logit Pre"].iloc[0]
+    assert pre.read_bytes == kv                         # whole cached context is read
+    assert pre.write_bytes == 2 * 2 * 64                # one new token per (batch, head): a 64 B line each
+    assert (s[s.name.str.endswith("Suf")].requests == 0).all()
+
+
+def test_weights_distinct_per_layer_kv_disjoint():
+    df, _ = toy_decode_df(layers=2)
+    g = MemoryTraceGenerator(df)
+    addrs = {}
+    for op in g.ops:
+        a, w, _ = g.op_requests(op)
+        addrs.setdefault((op.layer, op.name), set()).update(a[~w].tolist())
+    assert not addrs[(0, "QKV")] & addrs[(1, "QKV")]
+    assert not addrs[(0, "Logit Pre")] & addrs[(0, "Attend Pre")]
+
+
+def test_paged_layout_same_traffic():
+    df, _ = toy_decode_df()
+    c = MemoryTraceGenerator(df, TraceConfig(kv_layout="contiguous")).totals()
+    p = MemoryTraceGenerator(df, TraceConfig(kv_layout="paged", kv_block_tokens=16)).totals()
+    assert c["read_bytes"] == p["read_bytes"] and c["write_bytes"] == p["write_bytes"]
+
+
+def test_writers_formats():
+    df, _ = toy_decode_df()
+    g = MemoryTraceGenerator(df, TraceConfig(max_addr=1 << 20))
+    with tempfile.TemporaryDirectory() as d:
+        n = g.write_loadstore(os.path.join(d, "ls"))
+        lines = open(os.path.join(d, "ls")).read().splitlines()
+        assert len(lines) == n == g.totals()["requests"]
+        for ln in lines:
+            op, addr = ln.split()
+            assert op in ("LD", "ST") and int(addr, 16) % 64 == 0 and int(addr, 16) < (1 << 20)
+
+        insts = g.write_simpleo3(os.path.join(d, "o3"))
+        o3 = [ln.split() for ln in open(os.path.join(d, "o3"))]
+        assert all(len(t) in (2, 3) and all(x.isdigit() for x in t) for t in o3)
+        assert insts == sum(int(t[0]) + 1 for t in o3)
+        assert sum(len(t) == 3 for t in o3) == g.totals()["write_bytes"] // 64
+
+        g.write_timed(os.path.join(d, "t"))
+        ts = [float(ln.split()[0]) for ln in open(os.path.join(d, "t")) if not ln.startswith("#")]
+        assert ts == sorted(ts)
+
+
+@pytest.fixture(scope="module")
+def genz_tmp():
+    from GenZ.memory_trace.__main__ import _redirect_genz_data_dir
+    _redirect_genz_data_dir()
+
+
+@pytest.mark.parametrize("phase", ["prefill", "decode", "chunked"])
+def test_real_genz_kv_plan(genz_tmp, phase):
+    from GenZ import chunked_modeling, decode_modeling, prefill_modeling
+    m = "meta-llama/meta-llama-3.1-8b"
+    if phase == "prefill":
+        df = prefill_modeling(model=m, batch_size=1, input_tokens=256, system_name="H100_GPU")["model_df"]
+        new_tok = 256
+    elif phase == "decode":
+        df = decode_modeling(model=m, batch_size=4, input_tokens=512, Bb=1, system_name="H100_GPU")["model_df"]
+        new_tok = 4
+    else:
+        df = chunked_modeling(model=m, prefill_kv_sizes=[(512, 128)], decode_kv_sizes=[300, 400],
+                              system_name="H100_GPU")["model_df"]
+        new_tok = 128 + 2
+    g = MemoryTraceGenerator(df, TraceConfig(layers=1, include_activations=False))
+    s = g.summary()
+    attn = s[s.op_type.isin(["Logit", "Attend"])]
+    kv_token_bytes = 8 * 128 * 2                       # Hkv * D * bf16
+    assert attn.write_bytes.sum() == 2 * new_tok * kv_token_bytes
+    w = s[s.op_type == "GEMM"]
+    assert (w.read_bytes > 0).all()
+
+
+def test_ramulator_roundtrip():
+    from GenZ.memory_trace import RamulatorConfig, run_trace
+    try:
+        from GenZ.memory_trace.ramulator_runner import import_ramulator
+        import_ramulator()
+    except ImportError:
+        pytest.skip("ramulator2 is not built")
+    df, _ = toy_decode_df(layers=2, N=256)
+    g = MemoryTraceGenerator(df)
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "t")
+        g.write_loadstore(p)
+        r = run_trace(p, "loadstore", RamulatorConfig(dram="DDR4", channels=1))
+        assert r["read_reqs"] + r["write_reqs"] == g.totals()["requests"]
+        assert r["time_ns"] > 0
+        p3 = os.path.join(d, "o3")
+        r3 = run_trace(p3, "simpleo3", RamulatorConfig(dram="DDR4", channels=1),
+                       num_expected_insts=g.write_simpleo3(p3))
+        assert r3["time_ns"] > 0
+
+        from GenZ.memory_trace import run_channels
+        chans = g.write_loadstore_channels(os.path.join(d, "s"), 4)
+        assert sum(n for _, n in chans) == g.totals()["requests"]
+        rc = run_channels(chans, RamulatorConfig(dram="DDR4", channels=4))
+        assert rc["read_reqs"] + rc["write_reqs"] == g.totals()["requests"]
+        assert rc["time_ns"] == max(rc["channel_time_ns"])
+
+
+def test_memory_engine_switch(genz_tmp):
+    """NPU(memory_engine='ramulator') swaps GenZ's bytes/BW memory time for Ramulator's."""
+    try:
+        from GenZ.memory_trace.ramulator_runner import import_ramulator
+        import_ramulator()
+    except ImportError:
+        pytest.skip("ramulator2 is not built")
+    from GenZ import NPU, decode_modeling
+    from GenZ.memory_trace.ramulator_engine import RamulatorMemoryModel
+    kw = dict(model="gpt-2", batch_size=4, input_tokens=512, Bb=1, system_name="H100_GPU")
+    base = decode_modeling(**kw)
+    ram = decode_modeling(memory_engine="ramulator", ramulator_config={"dram": "H100_SXM"}, **kw)
+    mem_col = "Memory time (msec)"
+    assert ram["Latency"] > 0 and (ram["model_df"][mem_col].astype(float) > 0).any()
+    # Same bytes; Ramulator's H100 (3.35 TB/s, <100% efficient) is slower than GenZ's ideal 3.65 TB/s.
+    assert ram["Latency"] >= base["Latency"] * 0.95
+    assert (ram["model_df"]["Input_w (MB)"] == base["model_df"]["Input_w (MB)"]).all()
+
+    # An NPU object carries the switch too, and a model instance can be shared.
+    model = RamulatorMemoryModel()
+    npu = NPU(flops=989, offchip_mem_bw=3400, memory_engine="ramulator", ramulator_config=model)
+    again = decode_modeling(**{**kw, "system_name": npu})
+    assert again["Latency"] > 0 and npu.uses_ramulator()
+
+    # Default stays analytical.
+    assert not NPU().uses_ramulator()
