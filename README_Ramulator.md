@@ -69,7 +69,9 @@ speculative-decode functions and `get_inference_system`. When a function receive
 
 | File | Change |
 |---|---|
-| `.gitmodules`, `ramulator2/` | Ramulator 2 added as a git submodule (`https://github.com/CMU-SAFARI/ramulator2.git`) |
+| `.gitmodules`, `third_party/ramulator2/` | Ramulator 2 added as a third-party git submodule (`https://github.com/CMU-SAFARI/ramulator2.git`), `ignore = dirty` |
+| `scripts/build_ramulator.sh` | Fetches and builds the submodule; GenZ runs it automatically on first use |
+| `pyproject.toml`, `requirements.txt`, `.gitignore`, `README.md` | `pyyaml` dependency (Ramulator codegen); `GenZ.memory_trace` added to the packages; build logs ignored; build step in the install instructions |
 | `GenZ/npu.py` | New constructor arguments `memory_engine='GenZ'` and `ramulator_config=None`; new methods `set_memory_engine()` and `uses_ramulator()`; the Ramulator model is stored as `NPU._memory_model` |
 | `GenZ/operator_base.py` | `get_memory_time()`: with the Ramulator engine, the time for `off`-chip tensors comes from `system._memory_model.memory_time(op, system)`. `get_roofline()`: the division by `memory_efficiency` is skipped with the Ramulator engine |
 | `GenZ/LLM_inference/utils.py` | `get_inference_system(..., memory_engine=None, ramulator_config=None)` forwards the switch to the `NPU` |
@@ -101,19 +103,44 @@ Tests: `tests/test_memory_trace.py` (10 tests, including the switch).
 
 ## Setup
 
-Ramulator needs a C++20 compiler (GCC 12 or newer). On this machine that is gcc-toolset-14.
+Ramulator 2 is a third-party git submodule at `third_party/ramulator2`
+(`https://github.com/CMU-SAFARI/ramulator2.git`, pinned to commit `7bead6c`, v2.1.0-54).
+It is fetched and built automatically. You need:
+
+- `cmake` 3.14 or newer
+- a C++20 compiler: g++ 12 or newer, or clang++ 16 or newer
+- Python 3.10 or newer with `pyyaml` (in `requirements.txt`)
+- network access on the first build, so CMake can fetch yaml-cpp, fmt and nanobind
+
+**Automatic build.** The first time GenZ needs Ramulator (`memory_engine="ramulator"`,
+`python -m GenZ.memory_trace --run`, or `bw_compare`), it runs
+`scripts/build_ramulator.sh` for the Python interpreter in use, then imports the result.
+The build log is written to `third_party/.build-logs/ramulator2.log`. Later runs reuse the
+build. Set `GENZ_RAMULATOR_AUTOBUILD=0` to turn the automatic build off.
+
+**Manual build** (for example, right after cloning):
 
 ```bash
-git submodule update --init ramulator2
-cd ramulator2 && mkdir -p build && cd build
-CXX=/opt/rh/gcc-toolset-14/root/usr/bin/g++ cmake .. && make -j
+git clone --recurse-submodules <repo-url>     # or: git submodule update --init third_party/ramulator2
+scripts/build_ramulator.sh                    # does nothing if already built
+scripts/build_ramulator.sh --force            # rebuild
 ```
 
-This builds `libramulator.so` and the Python module `ramulator2/python/ramulator`, which
-`GenZ.memory_trace` finds automatically. To use a different build, set `RAMULATOR_PYTHON`.
+The script does the following:
 
-The build regenerates some files under `ramulator2/src/ramulator/dram/impl/`, so the
-submodule shows them as modified. To restore them, run `git -C ramulator2 checkout .`.
+1. Fetches the submodule if it is missing.
+2. Picks a compiler: `$CXX` if set, otherwise the first suitable `g++`, `g++-1x`,
+   `/opt/rh/gcc-toolset-1x` or `clang++`.
+3. Builds the Python bindings for `$PYTHON` (default `python3`) and checks that
+   `ramulator._ramulator` imports.
+
+To use a Ramulator build somewhere else, set `RAMULATOR_PYTHON` to its `python/` folder;
+the automatic build is then skipped.
+
+The build regenerates some tracked files under `third_party/ramulator2/src/ramulator/dram/impl/`
+(formatting only). The submodule is marked `ignore = dirty` in `.gitmodules`, so this does
+not show up as a change in GenZ. To restore those files, run
+`git -C third_party/ramulator2 checkout .`.
 
 ## Results (Llama-3.1-8B, bf16, `H100_GPU`)
 

@@ -8,17 +8,17 @@ See [ANALYSIS.md](ANALYSIS.md) for a bandwidth comparison of ECHELON and Ramulat
 
 ## Setup
 
-Build the `ramulator2` submodule with the Python you run GenZ with (C++20 compiler,
-e.g. gcc ≥ 12; on RHEL use `/opt/rh/gcc-toolset-14`):
+Ramulator 2 is the `third_party/ramulator2` submodule. GenZ builds it automatically the
+first time it is needed, for the Python you run GenZ with. To build it ahead of time:
 
 ```bash
-git submodule update --init ramulator2
-cd ramulator2 && mkdir -p build && cd build
-CXX=/opt/rh/gcc-toolset-14/root/usr/bin/g++ cmake .. -DPython_EXECUTABLE=$(which python)
-make -j && cd ../..
+git submodule update --init third_party/ramulator2   # if cloned without --recurse-submodules
+scripts/build_ramulator.sh
 ```
 
-`GenZ.memory_trace` finds `ramulator2/python` by itself (or set `RAMULATOR_PYTHON`).
+This needs cmake 3.14 or newer, g++ 12+ or clang++ 16+, and Python 3.10+ with `pyyaml`.
+[README_Ramulator.md](../../README_Ramulator.md) has the details and options
+(`GENZ_RAMULATOR_AUTOBUILD`, `RAMULATOR_PYTHON`, `CXX`, `PYTHON`).
 
 ## Command line
 
@@ -192,7 +192,7 @@ Planned steps:
    decode layer is 24M or more. Options:
    - **numba:** compile the per-set LRU loop.
    - **C++ in Ramulator:** a frontend with an L2 in front of the issuers, reusing the cache
-     logic in `ramulator2/src/ramulator/frontend/impl/processor/simpleO3/llc.cpp`, so the
+     logic in `third_party/ramulator2/src/ramulator/frontend/impl/processor/simpleO3/llc.cpp`, so the
      timing also covers hit latency and miss limits.
    - **Sampling:** simulate a subset of cache sets and scale the result.
 5. **Bound it before simulating every line.** Classify whole tensors instead of single
