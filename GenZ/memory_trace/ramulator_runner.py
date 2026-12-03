@@ -1,41 +1,77 @@
-"""Run a generated trace through Ramulator 2 (the ``ramulator2`` submodule).
+"""Run a generated trace through Ramulator 2 (the ``third_party/ramulator2`` submodule).
 
-Build Ramulator first (from the repository root)::
-
-    cd ramulator2 && mkdir -p build && cd build && cmake .. && make -j && cd ../..
-
-The Python package is then importable from ``ramulator2/python``; this module
-adds that directory to ``sys.path`` if ``import ramulator`` fails, or uses
+Ramulator is fetched and built the first time it is needed, by
+``scripts/build_ramulator.sh`` (run it yourself to build ahead of time; set
+``GENZ_RAMULATOR_AUTOBUILD=0`` to disable the automatic build). The Python package
+is then imported from ``third_party/ramulator2/python``, or from
 ``$RAMULATOR_PYTHON`` when set.
 """
 from __future__ import annotations
 
+import importlib
 import math
 import os
 import re
+import subprocess
 import sys
 from dataclasses import dataclass
 from typing import Optional
 
 _REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+RAMULATOR_DIR = os.path.join(_REPO, "third_party", "ramulator2")
+BUILD_SCRIPT = os.path.join(_REPO, "scripts", "build_ramulator.sh")
+
+
+def _try_import():
+    for name in [m for m in sys.modules if m == "ramulator" or m.startswith("ramulator.")]:
+        del sys.modules[name]                      # drop a half-imported package
+    importlib.invalidate_caches()
+    import ramulator  # noqa: F401
+    import ramulator._ramulator  # noqa: F401  (native module, loaded lazily by ramulator itself)
+    return ramulator
+
+
+def build_ramulator(force: bool = False) -> None:
+    """Fetch and build the Ramulator submodule for this Python (``scripts/build_ramulator.sh``)."""
+    log_dir = os.path.join(_REPO, "third_party", ".build-logs")
+    os.makedirs(log_dir, exist_ok=True)
+    log = os.path.join(log_dir, "ramulator2.log")
+    print(f"GenZ: building Ramulator 2 (one time, a few minutes); log: {log}",
+          file=sys.stderr, flush=True)
+    import fcntl
+    with open(log + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)           # one build at a time across processes
+        with open(log, "w") as out:
+            r = subprocess.run(["bash", BUILD_SCRIPT] + (["--force"] if force else []),
+                               stdout=out, stderr=subprocess.STDOUT,
+                               env=dict(os.environ, PYTHON=sys.executable))
+    if r.returncode != 0:
+        with open(log) as f:
+            tail = "".join(f.readlines()[-15:])
+        raise ImportError(f"Building Ramulator 2 failed (see {log}):\n{tail}")
 
 
 def import_ramulator():
+    """Import Ramulator's Python package, building the submodule first if needed."""
     try:
         import ramulator  # noqa: F401
+        import ramulator._ramulator  # noqa: F401
+        return ramulator
     except ImportError:
-        path = os.environ.get("RAMULATOR_PYTHON", os.path.join(_REPO, "ramulator2", "python"))
-        if path not in sys.path:
-            sys.path.insert(0, path)
-        try:
-            import ramulator  # noqa: F401
-        except ImportError as e:
-            raise ImportError(
-                f"Cannot import ramulator from {path}. Build the ramulator2 submodule "
-                "(cd ramulator2 && mkdir -p build && cd build && cmake .. && make -j) "
-                "with the Python you run GenZ with.") from e
-    import ramulator
-    return ramulator
+        pass
+    path = os.environ.get("RAMULATOR_PYTHON", os.path.join(RAMULATOR_DIR, "python"))
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    try:
+        return _try_import()
+    except ImportError as e:
+        err = e
+    if "RAMULATOR_PYTHON" in os.environ or os.environ.get("GENZ_RAMULATOR_AUTOBUILD", "1") == "0":
+        raise ImportError(
+            f"Cannot import ramulator from {path}. Build it with scripts/build_ramulator.sh "
+            "using the Python you run GenZ with.") from err
+    build_ramulator()
+    return _try_import()
 
 
 # name -> (DRAM class, org preset, timing preset, controller class, default channels)

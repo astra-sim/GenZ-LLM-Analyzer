@@ -119,7 +119,7 @@ def test_ramulator_roundtrip():
         from GenZ.memory_trace.ramulator_runner import import_ramulator
         import_ramulator()
     except ImportError:
-        pytest.skip("ramulator2 is not built")
+        pytest.skip("Ramulator 2 is not available (scripts/build_ramulator.sh)")
     df, _ = toy_decode_df(layers=2, N=256)
     g = MemoryTraceGenerator(df)
     with tempfile.TemporaryDirectory() as d:
@@ -147,7 +147,7 @@ def test_memory_engine_switch(genz_tmp):
         from GenZ.memory_trace.ramulator_runner import import_ramulator
         import_ramulator()
     except ImportError:
-        pytest.skip("ramulator2 is not built")
+        pytest.skip("Ramulator 2 is not available (scripts/build_ramulator.sh)")
     from GenZ import NPU, decode_modeling
     from GenZ.memory_trace.ramulator_engine import RamulatorMemoryModel
     kw = dict(model="gpt-2", batch_size=4, input_tokens=512, Bb=1, system_name="H100_GPU")
