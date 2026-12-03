@@ -1,3 +1,6 @@
 [submodule "GenZ/aiconfigurator"]
 	path = GenZ/aiconfigurator
 	url = https://github.com/ai-dynamo/aiconfigurator.git
+[submodule "ramulator2"]
+	path = ramulator2
+	url = https://github.com/CMU-SAFARI/ramulator2.git
