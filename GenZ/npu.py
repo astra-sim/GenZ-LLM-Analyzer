@@ -19,7 +19,9 @@ class NPU(object):
                 parallelism_hierarchy = "TP{1}_EP{1}_PP{1}",
                 network_config = None,
                 gear_params = None,
-                system_name = None
+                system_name = None,
+                memory_engine = 'GenZ',     # GenZ (bytes / BW) or ramulator (Ramulator 2 DRAM simulation)
+                ramulator_config = None,    # GenZ.memory_trace.RamulatorConfig, dict, or RamulatorMemoryModel
                 ):
 
         if unit is None:
@@ -57,6 +59,8 @@ class NPU(object):
             self.off_chip_mem_size = self._runtime_db._db.system_spec["gpu"]["mem_capacity"]
 
 
+        self.set_memory_engine(memory_engine, ramulator_config)
+
         self.num_nodes = num_nodes
         self.topology = topology
         self.bits = bits
@@ -69,6 +73,30 @@ class NPU(object):
             self.quantization_type = 'gear'
         else:
             self.quantization_type = None
+
+    def set_memory_engine(self, memory_engine='GenZ', ramulator_config=None):
+        """Choose how off-chip memory time is computed.
+
+        'GenZ':      bytes / offchip_mem_bw / memory_efficiency (default).
+        'ramulator': each operator's off-chip traffic is simulated in Ramulator 2
+                     (see GenZ/memory_trace/ramulator_engine.py). memory_efficiency is
+                     not applied; the DRAM model supplies its own efficiency.
+        """
+        assert memory_engine.lower() in ['genz', 'ramulator'], "Invalid memory_engine. Must be one of: GenZ, ramulator"
+        self.memory_engine = memory_engine
+        self._memory_model = None
+        if memory_engine.lower() == 'ramulator':
+            from .memory_trace.ramulator_engine import RamulatorMemoryModel
+            from .memory_trace.ramulator_runner import RamulatorConfig
+            if isinstance(ramulator_config, RamulatorMemoryModel):
+                self._memory_model = ramulator_config
+            elif isinstance(ramulator_config, dict):
+                self._memory_model = RamulatorMemoryModel(RamulatorConfig(**ramulator_config))
+            else:
+                self._memory_model = RamulatorMemoryModel(ramulator_config)
+
+    def uses_ramulator(self):
+        return getattr(self, 'memory_engine', 'GenZ').lower() == 'ramulator'
 
     def __str__(self):
         unit = Unit()
