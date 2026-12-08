@@ -242,7 +242,13 @@ def run_trace(trace_path: str, fmt: str = "loadstore", cfg: Optional[RamulatorCo
     sim = rm.Simulation(fe, mem)
     sim.run()
     sim.finalize()
-    stats = sim.stats
+    out = controller_summary(sim.stats, tick_ps, peak_bw)
+    out["stats"] = sim.stats
+    return out
+
+
+def controller_summary(stats: dict, tick_ps: int, peak_bw: float) -> dict:
+    """Summary of a finished simulation from Ramulator's stats dict."""
     ctrls = stats["memory_system"]["controller"]
     ctrls = ctrls if isinstance(ctrls, list) else [ctrls]
     cycles = max(c["cycles"] for c in ctrls)
@@ -264,5 +270,4 @@ def run_trace(trace_path: str, fmt: str = "loadstore", cfg: Optional[RamulatorCo
         "avg_read_latency_cycles": lat,
         "row_hit_rate": hits / max(1, hits + misses + conflicts),
         "row_conflict_rate": conflicts / max(1, hits + misses + conflicts),
-        "stats": stats,
     }

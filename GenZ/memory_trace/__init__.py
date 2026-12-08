@@ -13,6 +13,7 @@ Command line: ``python -m GenZ.memory_trace --help``.
 """
 from .generator import MemoryTraceGenerator, OpAccess, Stream, TraceConfig, generate_trace
 from .ramulator_runner import DRAM_PRESETS, RamulatorConfig, build_memory_system, run_channels, run_trace
+from .timed_driver import run_timed
 
 __all__ = ["MemoryTraceGenerator", "TraceConfig", "OpAccess", "Stream", "generate_trace",
-           "RamulatorConfig", "DRAM_PRESETS", "build_memory_system", "run_channels", "run_trace"]
+           "RamulatorConfig", "DRAM_PRESETS", "build_memory_system", "run_channels", "run_trace", "run_timed"]

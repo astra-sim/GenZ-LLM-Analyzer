@@ -6,6 +6,11 @@ Examples::
     python -m GenZ.memory_trace --model meta-llama/meta-llama-3.1-8b --phase decode \\
         --batch 8 --input-tokens 2048 --layers 1 -o decode.trace --run
 
+    # Timed replay: GenZ timestamps, 64-entry pending queue per channel on the generator side,
+    # per-request issue/completion times written to decode.timing.ch<i>
+    python -m GenZ.memory_trace --phase decode --batch 8 --input-tokens 2048 --layers 1 \\
+        --format timed --run --dram H100_SXM --queue-size 64 -o decode.timing
+
     # Prefill, SimpleO3 format (compute time becomes non-memory instructions)
     python -m GenZ.memory_trace --phase prefill --input-tokens 512 --layers 1 \\
         --format simpleo3 -o prefill.o3.trace --run --dram DDR5 --channels 4
@@ -87,6 +92,15 @@ def main(argv=None):
     r.add_argument("--in-order", action="store_true",
                    help="loadstore: one in-order stream over all channels (default: split the trace per "
                         "channel and simulate the channels independently, in parallel)")
+    r.add_argument("--queue-size", type=int, default=64,
+                   help="timed --run: pending-queue entries per channel on the trace-generator side; requests "
+                        "enter at their GenZ timestamp and the generator stalls while the queue is full "
+                        "(0: unbounded)")
+    r.add_argument("--issue-width", type=int, default=None,
+                   help="timed --run: requests offered to Ramulator per memory cycle "
+                        "(default: --frontend-clock-ratio)")
+    r.add_argument("--no-request-log", action="store_true",
+                   help="timed --run: skip the per-request output files, print only the summary")
     a = p.parse_args(argv)
 
     warnings.filterwarnings("ignore", category=FutureWarning)
@@ -111,14 +125,22 @@ def main(argv=None):
     if a.run:
         a.channels = num_channels(RamulatorConfig(dram=a.dram, channels=a.channels))
     split = a.run and a.format == "loadstore" and a.channels > 1 and not a.in_order
-    if split:
+    timed_run = a.run and a.format == "timed"
+    if timed_run:
+        # Nothing to write up front: the requests go straight from the generator into the
+        # queue, and the per-request output (which includes the timestamps) is written by the run.
+        n = gen.totals()["requests"]
+        print(f"timed requests from GenZ ({a.format}), replayed through a {a.queue_size or 'unbounded'}"
+              f"-entry queue per channel")
+    elif split:
         ch_traces = gen.write_loadstore_channels(a.output, a.channels, a.line_bytes)
         n = sum(c for _, c in ch_traces)
         a.output = f"{a.output}.ch[0-{a.channels - 1}]"
     else:
         n = gen.write(a.output, a.format, **kw)
     tot = gen.totals()
-    print(f"wrote {a.output} ({a.format}) in {time.time() - t0:.1f}s")
+    if not timed_run:
+        print(f"wrote {a.output} ({a.format}) in {time.time() - t0:.1f}s")
     print(f"  requests           {tot['requests']:,}" + (f"   (num_expected_insts {n:,})" if a.format == "simpleo3" else ""))
     print(f"  read / write       {tot['read_bytes'] / 2**20:,.1f} / {tot['write_bytes'] / 2**20:,.1f} MiB")
     print(f"  footprint          {tot['footprint_bytes'] / 2**30:,.2f} GiB "
@@ -132,11 +154,12 @@ def main(argv=None):
         print(f"  per-op summary     {a.summary_csv}")
 
     if a.run:
-        if a.format == "timed":
-            sys.exit("--run needs --format loadstore or simpleo3 (Ramulator has no built-in timed frontend).")
         rc = RamulatorConfig(dram=a.dram, org_preset=a.org_preset, timing_preset=a.timing_preset,
                              channels=a.channels, frontend_clock_ratio=a.frontend_clock_ratio, ipc=a.ipc)
         t0 = time.time()
+        if timed_run:
+            _report_timed(gen, tot, rc, a, t0)
+            return
         if split:
             res = run_channels(ch_traces, rc)
         else:
@@ -151,6 +174,37 @@ def main(argv=None):
         print(f"  row hit / conflict {res['row_hit_rate']:.1%} / {res['row_conflict_rate']:.1%}")
         if tot["genz_time_ns"]:
             print(f"  DRAM / GenZ time   {res['time_ns'] / tot['genz_time_ns']:.2f}x")
+
+
+def _report_timed(gen, tot, rc, a, t0):
+    from GenZ.memory_trace.timed_driver import run_timed
+    res = run_timed(gen, rc, queue_size=a.queue_size, issue_width=a.issue_width,
+                    out_prefix=None if a.no_request_log else a.output)
+    bw = tot["requests"] * a.line_bytes / res["time_ns"] if res["time_ns"] else 0
+
+    def row(label, d):
+        print(f"  {label:<18} mean {d['mean']:9,.1f}  p50 {d['p50']:9,.1f}  p99 {d['p99']:9,.1f}  "
+              f"max {d['max']:9,.1f} ns")
+
+    print(f"Ramulator ({a.dram} x{a.channels} ch, timed, queue {a.queue_size or 'unbounded'}/ch, "
+          f"issue width {res['issue_width']}) in {time.time() - t0:.1f}s")
+    print(f"  DRAM time          {res['time_ns'] / 1e3:,.1f} us  (last completion; {res['tick_ps']} ps/cycle)")
+    print(f"  achieved BW        {bw:,.1f} GB/s of {res['peak_bw_GBps']:,.1f} GB/s peak "
+          f"({bw / res['peak_bw_GBps']:.0%})")
+    print(f"  queue              max occupancy {res['max_queue_occupancy']}, "
+          f"{res['stalled_requests']:,} of {res['requests']:,} requests stalled by a full queue "
+          f"({res['stalled_requests'] / max(1, res['requests']):.1%})")
+    row("generator stall", res["stall_ns"])
+    row("queue delay", res["queue_delay_ns"])
+    row("read latency", res["read_latency_ns"])
+    row("write latency", res["write_latency_ns"])
+    row("total latency", res["total_latency_ns"])
+    print(f"  row hit / conflict {res['row_hit_rate']:.1%} / {res['row_conflict_rate']:.1%}")
+    if tot["genz_time_ns"]:
+        print(f"  DRAM / GenZ time   {res['time_ns'] / tot['genz_time_ns']:.2f}x")
+    if res["outputs"]:
+        print(f"  per-request log    {a.output}.ch[0-{a.channels - 1}]  "
+              "(id time_ns op addr enqueue_ns issue_ns complete_ns)")
 
 
 if __name__ == "__main__":

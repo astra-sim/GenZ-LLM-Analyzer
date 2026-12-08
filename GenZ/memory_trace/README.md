@@ -109,13 +109,46 @@ Llama-3.1-8B on `H100_GPU`, full step latency:
 | Prefill, batch 1, 512 tokens | 8,462 µs | 8,475 µs | 1.00× (compute-bound) |
 | Chunked: 256 new tokens on 1,024 cached + decodes at 2,000 and 3,000 | 5,038 µs | 5,934 µs | 1.18× |
 
+## Timed replay with a generator-side queue
+
+`--format timed --run` replays every request at its GenZ timestamp instead of as fast as the
+DRAM accepts, and reports when each request was issued and completed:
+
+```bash
+python -m GenZ.memory_trace --phase decode --batch 8 --input-tokens 2048 --layers 1 \
+    --format timed --run --dram H100_SXM --queue-size 64 -o decode.timing
+```
+
+* **Queue (trace-generator side).** Each channel has a pending queue of `--queue-size`
+  entries (`0`: unbounded). A request enters it at its GenZ timestamp; while the queue is
+  full the generator stalls, so later requests enter late (back-pressure).
+* **Issue.** Each memory cycle, up to `--issue-width` requests (default:
+  `--frontend-clock-ratio`, 8) are offered to Ramulator from the head of the queue, in
+  order, stopping at the first one the controller rejects.
+* **Completion.** A read completes when its data returns, a write when its write command is
+  issued (Ramulator's controller callbacks).
+* **Output.** `<output>.ch<i>`, one line per request:
+  `id time_ns op addr enqueue_ns issue_ns complete_ns`. `id` is the request's line in the
+  `timed` trace; `addr` is the address before channel mapping. `--no-request-log` prints only
+  the summary (stall, queue delay and read/write latency: mean, p50, p99, max).
+* Channels are simulated independently and in parallel, as in the default loadstore mode.
+
+From Python: `run_timed(gen, RamulatorConfig(dram="H100_SXM"), queue_size=64, out_prefix="decode.timing")`.
+It uses `ramulator._ramulator.StepSimulation` (send one request, tick the memory clock,
+collect completion cycles), which `third_party/patches/ramulator2-step-simulation.patch` adds
+to Ramulator's Python bindings; `scripts/build_ramulator.sh` applies it.
+
+Llama-3.1-8B decode (batch 8, 2048 context, 1 layer), `H100_SXM`, 64-entry queue: DRAM time
+502.1 µs (the unpaced loadstore run gives 501.9 µs). The DRAM is slower than GenZ's pacing
+(426.4 µs), so the queue stays full: mean queue delay 37 µs, mean read latency 69 ns once issued.
+
 ## Trace formats
 
 | `--format`  | Ramulator frontend | line                         | timing                                         |
 |-------------|--------------------|------------------------------|------------------------------------------------|
 | `loadstore` | `LoadStoreTrace`   | `LD 0x1f40` / `ST 0x1f80`    | none: issued as fast as DRAM accepts           |
 | `simpleo3`  | `SimpleO3`         | `<bubbles> <load> [<store>]` | GenZ compute time → non-memory instructions    |
-| `timed`     | (`External`)       | `<time_ns> <R\|W> 0x1f40`    | GenZ-predicted issue time, for custom drivers  |
+| `timed`     | `External` (via `timed_driver.py`) | `<time_ns> <R\|W> 0x1f40` | GenZ-predicted issue time; `--run` replays it through a generator-side queue |
 
 ## Model
 
