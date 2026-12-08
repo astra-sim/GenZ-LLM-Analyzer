@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Fetch and build the Ramulator 2 submodule (third_party/ramulator2) for GenZ's
-# memory_engine="ramulator".
+# Fetch, patch and build the Ramulator 2 submodule (third_party/ramulator2) for GenZ's
+# memory_engine="ramulator" and GenZ.memory_trace.
+#
+# GenZ's changes to Ramulator live outside the submodule, as third_party/patches/ramulator2-*.patch.
+# They are applied before building; a patch that is already applied is skipped. To return the
+# submodule to upstream: git -C third_party/ramulator2 checkout .
 #
 #   scripts/build_ramulator.sh            # build (skips if already built)
 #   scripts/build_ramulator.sh --force    # rebuild
@@ -24,8 +28,8 @@ FORCE=0
 
 die() { echo "build_ramulator: $*" >&2; exit 1; }
 
-check_import() {
-  PYTHONPATH="$RAM/python" "$PY" -c "import ramulator._ramulator" >/dev/null 2>&1
+check_import() {  # built, and built with the patches (StepSimulation comes from one)
+  PYTHONPATH="$RAM/python" "$PY" -c "import ramulator._ramulator as m; m.StepSimulation" >/dev/null 2>&1
 }
 
 # 1. Python
@@ -46,7 +50,22 @@ if [ ! -f "$RAM/CMakeLists.txt" ]; then
     || die "could not fetch $SUB (run: git submodule update --init $SUB)"
 fi
 
-# 3. Tools
+# 3. GenZ's patches
+PATCHES="$REPO/third_party/patches"
+for p in "$PATCHES"/ramulator2-*.patch; do
+  [ -e "$p" ] || continue
+  name=$(basename "$p")
+  if git -C "$RAM" apply --reverse --check "$p" >/dev/null 2>&1; then
+    echo "Patch $name: already applied"
+  elif git -C "$RAM" apply --check "$p" >/dev/null 2>&1; then
+    git -C "$RAM" apply "$p"
+    echo "Patch $name: applied"
+  else
+    die "patch $name does not apply to $SUB (restore it with: git -C $SUB checkout . ; or update the patch)"
+  fi
+done
+
+# 4. Tools
 command -v cmake >/dev/null 2>&1 || die "cmake >= 3.14 is required"
 
 cxx_ok() {  # $1 = compiler; accepts g++ >= 12 or clang++ >= 16
@@ -73,7 +92,7 @@ else
 fi
 export CXX
 
-# 4. Build (a build directory configured with another compiler/Python is reset)
+# 5. Build (a build directory configured with another compiler/Python is reset)
 BUILD="$RAM/build"
 if [ -f "$BUILD/CMakeCache.txt" ]; then
   if ! grep -q "CMAKE_CXX_COMPILER:[A-Z]*=$CXX\$" "$BUILD/CMakeCache.txt" \
