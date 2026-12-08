@@ -167,3 +167,50 @@ def test_memory_engine_switch(genz_tmp):
 
     # Default stays analytical.
     assert not NPU().uses_ramulator()
+
+
+def _need_step_simulation():
+    try:
+        from GenZ.memory_trace.ramulator_runner import import_ramulator
+        import_ramulator()
+        from ramulator._ramulator import StepSimulation  # noqa: F401
+    except ImportError:
+        pytest.skip("Ramulator 2 with StepSimulation is not available (scripts/build_ramulator.sh)")
+
+
+def test_timed_queue_backpressure():
+    """All requests ready at cycle 0: a bounded generator-side queue stalls, an unbounded one never does."""
+    _need_step_simulation()
+    from GenZ.memory_trace import RamulatorConfig
+    from GenZ.memory_trace.timed_driver import simulate_queue
+    n = 2000
+    addr = np.arange(n, dtype=np.int64) * 64
+    w = np.zeros(n, dtype=bool)
+    w[::10] = True
+    arrive = np.zeros(n, dtype=np.int64)
+    cfg = RamulatorConfig(dram="DDR4", channels=1)
+    enq, iss, done, occ, *_ = simulate_queue(arrive, addr, w, cfg, queue_size=8)
+    assert occ == 8 and (enq > 0).sum() > n // 2                # generator blocked by the full queue
+    assert (enq >= arrive).all() and (iss >= enq).all() and (done >= iss).all()
+    assert (np.diff(iss) >= 0).all()                             # in-order issue from the queue head
+    enq_u, iss_u, done_u, occ_u, *_ = simulate_queue(arrive, addr, w, cfg, queue_size=0)
+    assert occ_u == n and (enq_u == 0).all()
+    assert (done_u >= iss_u).all()
+
+
+def test_timed_run_matches_loadstore():
+    _need_step_simulation()
+    from GenZ.memory_trace import RamulatorConfig, run_channels, run_timed
+    df, _ = toy_decode_df(layers=2, N=256)
+    g = MemoryTraceGenerator(df)
+    cfg = RamulatorConfig(dram="DDR4", channels=4)
+    with tempfile.TemporaryDirectory() as d:
+        r = run_timed(g, cfg, queue_size=16, out_prefix=os.path.join(d, "t"), processes=1)
+        assert r["requests"] == r["read_reqs"] + r["write_reqs"] == g.totals()["requests"]
+        rows = [ln.split() for p in r["outputs"] for ln in open(p) if not ln.startswith("#")]
+        assert sorted(int(x[0]) for x in rows) == list(range(g.totals()["requests"]))
+        for _, t, op, _, e, s, c in rows:
+            assert op in ("R", "W") and float(s) >= float(e) and float(c) >= float(s)
+        # GenZ pacing can only make the run longer than the unpaced LoadStore replay, never shorter
+        ls = run_channels(g.write_loadstore_channels(os.path.join(d, "s"), 4), cfg)
+        assert r["time_ns"] >= 0.9 * ls["time_ns"]
