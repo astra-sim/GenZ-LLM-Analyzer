@@ -19,7 +19,7 @@ frontends read:
 
 Address map (all regions aligned to ``TraceConfig.align``)::
 
-    [ weights: one region per (layer, operator) ] [ KV cache: per layer, per sequence, K and V ]
+    [ weights: one region per (layer, operator), linear ] [ KV cache: per layer, per sequence, K and V ]
     [ activation ping-pong buffers ]
 
 Modelling choices (see ``TraceConfig`` to change them):
@@ -48,6 +48,10 @@ from typing import Iterator, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from .kv_address import KVBlockConfig, KVCacheAddressGenerator
+
+KV_LAYOUTS = ("contiguous", "stream", "random", "paged")
+
 MiB = 1 << 20  # GenZ's "MB" columns are binary megabytes.
 
 
@@ -61,9 +65,11 @@ class TraceConfig:
     include_activations: bool = True     # emit activation reads/writes (Input_a / Output)
     attn_scores_on_chip: bool = True     # Logit output / Attend input stay on chip
     kv_writeback: bool = True            # write new tokens' K/V into the cache
-    kv_layout: str = "contiguous"        # "contiguous" ([B][Hkv][Ntok][D]) or "paged"
-    kv_block_tokens: int = 16            # tokens per KV block when kv_layout == "paged"
-    seed: int = 0                        # paged-KV block placement and embedding rows
+    kv_layout: str = "contiguous"        # "contiguous" ([B][Hkv][Ntok][D]); or blocks of kv_block_tokens
+                                         # (kv_address.py) placed "stream" (in read order) or "random";
+                                         # "paged" = "random"
+    kv_block_tokens: int = 16            # tokens per KV block for the "stream" / "random" layouts
+    seed: int = 0                        # random KV block placement and embedding rows
 
 
 @dataclass
@@ -204,8 +210,8 @@ class MemoryTraceGenerator:
 
     def __init__(self, model_df: pd.DataFrame, config: Optional[TraceConfig] = None):
         self.cfg = config or TraceConfig()
-        if self.cfg.kv_layout not in ("contiguous", "paged"):
-            raise ValueError(f"kv_layout must be 'contiguous' or 'paged', got {self.cfg.kv_layout!r}")
+        if self.cfg.kv_layout not in KV_LAYOUTS:
+            raise ValueError(f"kv_layout must be one of {KV_LAYOUTS}, got {self.cfg.kv_layout!r}")
         self.df = model_df.reset_index(drop=True)
         self._rng = np.random.default_rng(self.cfg.seed)
         self._cols = {k: _col(self.df, k) for k in
@@ -354,16 +360,7 @@ class MemoryTraceGenerator:
                 for h in range(Hkv):
                     ext.append((base + ((b * seq.Hkv + h) * seq.ntok + lo) * tb, (hi - lo) * tb))
             return ext
-        bt = self.cfg.kv_block_tokens
-        nblk = math.ceil(seq.ntok / bt)
-        blk_bytes = seq.Hkv * bt * tb                    # block = [Hkv][bt][D]
-        for b in range(B):
-            for blk in range(lo // bt, math.ceil(hi / bt)):
-                t0, t1 = max(lo, blk * bt), min(hi, (blk + 1) * bt)
-                phys = int(seq.perm[b * nblk + blk])
-                for h in range(Hkv):
-                    ext.append((base + phys * blk_bytes + (h * bt + t0 - blk * bt) * tb, (t1 - t0) * tb))
-        return ext
+        return seq.kv[kind].extents(lo, hi, batch=B, kv_heads=Hkv)   # blocks: kv_address.py
 
     def _build(self):
         cfg = self.cfg
@@ -381,16 +378,19 @@ class MemoryTraceGenerator:
 
         # KV cache.
         seqs, attn = self._attention_plan()
+        blocks = KVBlockConfig(cfg.kv_block_tokens, "random" if cfg.kv_layout == "paged" else cfg.kv_layout,
+                               cfg.seed) if cfg.kv_layout != "contiguous" else None
         for seq in seqs.values():
-            if cfg.kv_layout == "paged":
-                bt = cfg.kv_block_tokens
-                nblk = math.ceil(seq.ntok / bt)
-                seq.perm = self._rng.permutation(seq.B * nblk)
-                size = seq.B * nblk * seq.Hkv * bt * seq.tok_bytes
-            else:
-                size = seq.nbytes
-            seq.base["K"] = alloc.alloc(size)
-            seq.base["V"] = alloc.alloc(size)
+            if blocks is None:
+                seq.base["K"] = alloc.alloc(seq.nbytes)
+                seq.base["V"] = alloc.alloc(seq.nbytes)
+                continue
+            # K and V of a sequence group share one block table, as in vLLM.
+            geom = (seq.B, seq.Hkv, seq.ntok, seq.D, seq.bpe)
+            k = KVCacheAddressGenerator(0, *geom, blocks, rng=self._rng)
+            seq.base["K"] = k.base = alloc.alloc(k.nbytes)
+            seq.base["V"] = alloc.alloc(k.nbytes)
+            seq.kv = {"K": k, "V": KVCacheAddressGenerator(seq.base["V"], *geom, blocks, block_table=k.block_table)}
         self.kv_end = alloc.cursor
 
         # Activations: two ping-pong buffers as large as the largest activation.

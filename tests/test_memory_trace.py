@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 
 from GenZ.memory_trace import MemoryTraceGenerator, TraceConfig
+from GenZ.memory_trace.generator import extents_to_lines
 
 MiB = 1 << 20
 
@@ -77,6 +78,61 @@ def test_paged_layout_same_traffic():
     c = MemoryTraceGenerator(df, TraceConfig(kv_layout="contiguous")).totals()
     p = MemoryTraceGenerator(df, TraceConfig(kv_layout="paged", kv_block_tokens=16)).totals()
     assert c["read_bytes"] == p["read_bytes"] and c["write_bytes"] == p["write_bytes"]
+
+
+def test_kv_address_stream_and_random():
+    """Stream places blocks in read order (a linear walk); random permutes them; same bytes either way."""
+    from GenZ.memory_trace import KVBlockConfig, KVCacheAddressGenerator
+    geom = dict(base=1 << 20, batch=3, kv_heads=2, tokens=100, head_dim=32, bytes_per_elem=2)
+    s = KVCacheAddressGenerator(**geom, cfg=KVBlockConfig(16, "stream"))
+    r = KVCacheAddressGenerator(**geom, cfg=KVBlockConfig(16, "random", seed=1))
+    assert s.blocks_per_seq == 7 and s.tokens == 112 and s.block_bytes == 2 * 16 * 64
+    assert (s.block_table.ravel() == np.arange(21)).all()
+    assert sorted(r.block_table.ravel().tolist()) == list(range(21))
+    assert not (r.block_table.ravel() == np.arange(21)).all()
+    ls, lr = s.lines(0, 112), r.lines(0, 112)
+    assert (np.diff(ls) == 64).all() and ls[0] == 1 << 20                 # whole cache, one linear walk
+    assert sorted(ls.tolist()) == sorted(lr.tolist())                     # same lines, other order
+    assert (np.diff(lr) != 64).sum() >= 10                                # jumps between blocks
+    blk = (lr - (1 << 20)) // s.block_bytes                               # each block read whole, in turn
+    assert (blk.reshape(21, -1) == r.block_table.reshape(21, 1)).all()
+    # partial ranges: tokens [5, 20) of sequence 0 only, both heads
+    e = s.extents(5, 20, batch=1)
+    assert e == [(geom["base"] + 5 * 64, 11 * 64), (geom["base"] + (16 + 5) * 64, 11 * 64),
+                 (geom["base"] + s.block_bytes, 4 * 64), (geom["base"] + s.block_bytes + 16 * 64, 4 * 64)]
+    with pytest.raises(ValueError):
+        KVBlockConfig(16, "zigzag")
+
+
+@pytest.mark.parametrize("layout", ["stream", "random"])
+def test_kv_layouts_in_generator(layout):
+    """Block layouts carry the same traffic as contiguous; weights stay linear; K and V share a block table."""
+    df, kv = toy_decode_df(layers=2, N=256)
+    c = MemoryTraceGenerator(df, TraceConfig(kv_layout="contiguous"))
+    g = MemoryTraceGenerator(df, TraceConfig(kv_layout=layout, kv_block_tokens=16))
+    assert c.totals()["read_bytes"] == g.totals()["read_bytes"]
+    assert c.totals()["write_bytes"] == g.totals()["write_bytes"]
+    wq = [g.op_requests(op)[0] for op in g.ops if op.name == "QKV"]
+    for a in wq:                                                          # one linear weight region per layer
+        assert (np.diff(np.sort(a[a < g.weights_end])) == 64).all()
+    pre = next(op for op in g.ops if op.name == "Logit Pre" and op.layer == 0)
+    rd = next(st for st in pre.streams if st.name == "K-cache read")
+    lines = extents_to_lines(rd.extents, 64)
+    assert len(lines) * 64 == kv and lines.min() >= g.weights_end and lines.max() < g.kv_end
+    jumps = int((np.diff(lines) != 64).sum())
+    if layout == "stream":   # linear within each sequence; B=2 sequences, one jump over the spare
+        # block reserved for the appended token
+        assert jumps == 2 - 1
+    else:
+        assert jumps > 10
+
+
+def test_paged_is_random():
+    df, _ = toy_decode_df(layers=2, N=256)
+    a = MemoryTraceGenerator(df, TraceConfig(kv_layout="paged", seed=3))
+    b = MemoryTraceGenerator(df, TraceConfig(kv_layout="random", seed=3))
+    for oa, ob in zip(a.ops, b.ops):
+        assert (a.op_requests(oa)[0] == b.op_requests(ob)[0]).all()
 
 
 def test_writers_formats():

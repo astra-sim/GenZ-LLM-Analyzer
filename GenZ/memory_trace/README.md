@@ -32,7 +32,7 @@ python -m GenZ.memory_trace --phase chunked --prefill-kv '[[1024,256]]' --decode
     --layers 1 -o chunk.trace --summary-csv chunk_ops.csv
 ```
 
-`--help` lists all options (paged KV layout, activations on/off, address wrap, …).
+`--help` lists all options (KV layout, activations on/off, address wrap, …).
 
 ### DRAM presets (`--dram`)
 
@@ -142,6 +142,94 @@ Llama-3.1-8B decode (batch 8, 2048 context, 1 layer), `H100_SXM`, 64-entry queue
 502.1 µs (the unpaced loadstore run gives 501.9 µs). The DRAM is slower than GenZ's pacing
 (426.4 µs), so the queue stays full: mean queue delay 37 µs, mean read latency 69 ns once issued.
 
+With `--queue-size 256` (same workload) the results barely change, because this decode step is
+limited by DRAM bandwidth: a deeper queue moves the waiting from the generator into the queue.
+
+| `--layers` | requests | GenZ time | DRAM time | achieved BW | max occupancy | stalled by a full queue |
+|---|---|---|---|---|---|---|
+| 1 | 24.3M | 426.4 µs | 502.1 µs | 93% | 256 | 99.0% |
+| 2 | 32.2M | 564.5 µs | 664.7 µs | 93% | 256 | 99.3% |
+| all (32) | 268.8M | 4,705.7 µs | 5,547.5 µs | 93% | 256 | 99.9% |
+
+Mean queue delay 37.3 µs (p99 74.0 µs) against a 68.7 ns mean read latency once issued. The
+per-request logs of the 1-layer run satisfy every queue invariant: each request enters at or after
+its timestamp and is issued, then completed, after it enters; entry and issue are in order per
+channel; occupancy never exceeds 256; and a request enters late only when the queue was full the
+cycle before. The `all` run took 3.6 min and 24 GB of RAM with `--no-request-log`; the 1-layer
+per-request logs alone are 1.5 GB.
+
+### Are all layers the same?
+
+For Llama-3.1-8B, yes apart from their addresses: across the 32 decoder layers every operator has the
+same bytes, request count (7,886,336 per layer) and GenZ latency (138.04 µs per layer), because GenZ
+describes the model as one layer repeated. Each layer has its own weights (436 MB apart) and KV cache
+(67.6 MB apart); the activation buffers are shared. In Ramulator the layers also cost the same:
+each extra layer adds 162.6 µs of DRAM time, and the 31 extra layers of the `all` run average
+162.75 µs.
+
+The classifier is outside the repeated block and is always traced, and here it is the largest
+single op (about 288 µs of the 426 µs of a 1-layer run). The summary's `x32 layers -> full model`
+scale therefore counts it 32 times. Estimate the full model as
+`run(1 layer) + (n_layers - 1) x (run(2 layers) - run(1 layer))`: 502.1 + 31 x 162.6 = 5,543 µs
+of DRAM time, against 5,547.5 µs measured with `--layers all`. Models whose layers differ (alternating
+local/global attention, dense layers before MoE layers) need `--layers` large enough to cover them.
+
+## KV cache addresses
+
+`kv_address.py` gives the KV cache its addresses; weights always get linear ones, one region per
+(layer, operator) in layer order. `--kv-layout` picks the KV layout:
+
+| `--kv-layout` | KV tensor (K or V, per layer) |
+|---|---|
+| `contiguous` (default) | `[B][Hkv][tokens][D]`, one row of tokens per (sequence, head) |
+| `stream` | blocks of `--kv-block-tokens` tokens, `[Hkv][block_tokens][D]` each, placed in read order: a context read walks the region linearly |
+| `random` (`paged`) | the same blocks at a random permutation of the physical blocks (`--seed`), as a paged allocator leaves them: a context read jumps every block |
+
+The reads visit blocks in the same order in both block layouts (sequence, logical block, head);
+only the placement differs. K and V of a layer share one block table, as in vLLM.
+
+```bash
+python -m GenZ.memory_trace --phase decode --batch 8 --input-tokens 2048 --layers 1 \
+    --kv-layout random --kv-block-tokens 16 --format timed --run --dram H100_SXM
+```
+
+On its own, without GenZ (a K/V read of the context plus the appended token, per layer):
+
+```bash
+python -m GenZ.memory_trace.kv_trace --batch 8 --kv-heads 8 --head-dim 128 --tokens 2048 \
+    --block-tokens 16 --pattern random -o kv.trace
+```
+
+```python
+from GenZ.memory_trace import KVBlockConfig, KVCacheAddressGenerator
+k = KVCacheAddressGenerator(base=0, batch=8, kv_heads=8, tokens=2049, head_dim=128, bytes_per_elem=2,
+                            cfg=KVBlockConfig(block_tokens=16, pattern="random", seed=0))
+k.block_table          # (batch, blocks_per_seq) logical -> physical block
+k.lines(0, 2048)       # 64 B request addresses of a context read, in read order
+```
+
+`contiguous` and `paged` give exactly the same requests as before `kv_address.py` was added
+(checked on Llama-3.1-8B, 2 layers, 64.4M values each). A `stream` context read goes from line to
+line within each sequence (one jump between sequences, over the block reserved for the
+appended token); `random` places every block exactly once, in shuffled order; both carry the same bytes
+as `contiguous`.
+
+Effect on the decode step (Llama-3.1-8B, batch 8, 2048 context, 1 layer, `H100_SXM`, timed,
+`--queue-size 256`):
+
+| `--kv-layout` | block | DRAM time | row hit / conflict |
+|---|---|---|---|
+| `contiguous` | — | 502.1 µs | 93.6% / 3.7% |
+| `stream` | 16 tokens (32 KiB) | 502.1 µs | 93.6% / 3.7% |
+| `random` | 16 tokens (32 KiB) | 500.8 µs | 93.1% / 4.2% |
+| `stream` | 1 token (2 KiB) | 502.2 µs | 93.6% / 3.7% |
+| `random` | 1 token (2 KiB) | 504.9 µs | 90.3% / 7.0% |
+
+Random placement shows only with small blocks, where row conflicts nearly double, and moves the
+step by under 1%: the KV cache is 64 MiB of a 1.45 GiB footprint dominated by weights and the
+classifier, and even a 2 KiB block is 32 consecutive lines. The standalone `kv_trace` output, or
+longer contexts and larger batches, isolate the KV effect better.
+
 ## Trace formats
 
 | `--format`  | Ramulator frontend | line                         | timing                                         |
@@ -153,7 +241,7 @@ Llama-3.1-8B decode (batch 8, 2048 context, 1 layer), `H100_SXM`, 64-entry queue
 ## Model
 
 * **Address map**: weights (one region per layer and operator), then the KV cache
-  (per layer and sequence, K and V, `[B][Hkv][tokens][D]` or paged blocks),
+  (per layer and sequence, K and V, `[B][Hkv][tokens][D]` or blocks placed `stream` / `random`, see above),
   then two activation ping-pong buffers.
 * **GEMM**: weight, input and output streams interleaved in proportion.
 * **Attention**: `Logit` reads the K cache, `Attend` reads the V cache; the new

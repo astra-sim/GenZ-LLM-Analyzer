@@ -91,8 +91,12 @@ def main(argv=None):
     t.add_argument("--no-activations", action="store_true")
     t.add_argument("--scores-off-chip", action="store_true", help="attention scores go through DRAM")
     t.add_argument("--no-kv-writeback", action="store_true")
-    t.add_argument("--kv-layout", choices=["contiguous", "paged"], default="contiguous")
-    t.add_argument("--kv-block-tokens", type=int, default=16)
+    t.add_argument("--kv-layout", choices=["contiguous", "stream", "random", "paged"], default="contiguous",
+                   help="KV cache addresses: contiguous [B][Hkv][N][D]; or blocks of --kv-block-tokens placed "
+                        "in read order (stream) or at random physical blocks (random; 'paged' is the same). "
+                        "Weights are always linear")
+    t.add_argument("--kv-block-tokens", type=int, default=16, help="tokens per KV block (stream / random)")
+    t.add_argument("--seed", type=int, default=0, help="random KV block placement and embedding rows")
     t.add_argument("--core-ghz", type=float, default=2.0, help="simpleo3: compute ns -> instructions")
     t.add_argument("--summary-csv", help="write the per-operator traffic table here")
 
@@ -133,7 +137,7 @@ def main(argv=None):
     cfg = TraceConfig(line_bytes=a.line_bytes, max_addr=a.max_addr, layers=a.layers,
                       include_activations=not a.no_activations, attn_scores_on_chip=not a.scores_off_chip,
                       kv_writeback=not a.no_kv_writeback, kv_layout=a.kv_layout,
-                      kv_block_tokens=a.kv_block_tokens)
+                      kv_block_tokens=a.kv_block_tokens, seed=a.seed)
     t0 = time.time()
     gen = MemoryTraceGenerator(df, cfg)
     kw = {"core_ghz": a.core_ghz, "ipc": a.ipc} if a.format == "simpleo3" else {}
