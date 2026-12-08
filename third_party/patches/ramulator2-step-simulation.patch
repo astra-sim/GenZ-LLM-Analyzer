@@ -1,0 +1,134 @@
+diff --git a/src/ramulator/python/bindings.cpp b/src/ramulator/python/bindings.cpp
+index fb1dd34..b74741d 100644
+--- a/src/ramulator/python/bindings.cpp
++++ b/src/ramulator/python/bindings.cpp
+@@ -1,9 +1,14 @@
+ #include <nanobind/nanobind.h>
++#include <nanobind/stl/pair.h>
+ #include <nanobind/stl/string.h>
++#include <nanobind/stl/vector.h>
+ 
++#include <cstdint>
+ #include <memory>
+ #include <sstream>
+ #include <stdexcept>
++#include <utility>
++#include <vector>
+ 
+ #include "ramulator/base/factory.h"
+ #include "ramulator/frontend/i_frontend.h"
+@@ -95,6 +100,96 @@ class Simulation {
+   }
+ };
+ 
++// ---- Externally driven simulation ----
++//
++// For drivers that own the request stream (e.g. a timed trace with a bounded
++// issue queue on the generator side). The frontend must be ``External``: the
++// caller offers one request at a time with send() (accepted or rejected by the
++// memory controller), advances the memory clock with tick(), and collects each
++// accepted request's completion cycle with pop_completions(). A read completes
++// when its data returns, a write when its write command issues (Ramulator's
++// controller callbacks).
++
++class StepSimulation {
++  std::unique_ptr<IFrontEnd> m_frontend;
++  std::unique_ptr<IMemorySystem> m_memory_system;
++  int64_t m_clk = 0;  // memory cycles ticked so far
++  std::vector<int64_t> m_done_tags;
++  std::vector<int64_t> m_done_clks;
++  bool m_finalized = false;
++
++ public:
++  explicit StepSimulation(nb::dict config) {
++    ConfigNode cfg = py_to_confignode(config);
++    m_frontend.reset(Factory::create_frontend(cfg));
++    m_memory_system.reset(Factory::create_memory_system(cfg));
++    m_frontend->connect_memory_system(m_memory_system.get());
++    m_memory_system->connect_frontend(m_frontend.get());
++  }
++
++  StepSimulation(const StepSimulation&) = delete;
++  StepSimulation& operator=(const StepSimulation&) = delete;
++
++  ~StepSimulation() noexcept {
++    try {
++      finalize();
++    } catch (...) {
++    }
++  }
++
++  // Offer one request; returns whether the memory system accepted it. ``tag`` is
++  // reported back with the completion cycle. ``size_bytes`` <= 0 uses the memory
++  // system's transaction size, as Ramulator's trace frontends do.
++  bool send(int64_t addr, bool is_write, int64_t tag, int size_bytes) {
++    if (size_bytes <= 0) {
++      size_bytes = m_memory_system->get_tx_bytes();
++    }
++    auto cb = [this, tag](Request&) {
++      m_done_tags.push_back(tag);
++      m_done_clks.push_back(m_clk);
++    };
++    return m_frontend->receive_external_requests(is_write ? Request::Type::Write : Request::Type::Read,
++                                                 static_cast<Addr_t>(addr), 0, cb, size_bytes);
++  }
++
++  // Advance the memory system by ``n`` of its clock cycles.
++  void tick(int64_t n) {
++    for (int64_t i = 0; i < n; i++) {
++      m_clk++;
++      m_memory_system->tick();
++    }
++  }
++
++  int64_t clk() const { return m_clk; }
++  size_t num_completed() const { return m_done_tags.size(); }
++
++  // (tags, completion cycles) of requests completed since the last call.
++  std::pair<std::vector<int64_t>, std::vector<int64_t>> pop_completions() {
++    std::pair<std::vector<int64_t>, std::vector<int64_t>> out{std::move(m_done_tags), std::move(m_done_clks)};
++    m_done_tags.clear();
++    m_done_clks.clear();
++    return out;
++  }
++
++  void finalize() {
++    if (m_finalized) {
++      return;
++    }
++    m_frontend->finalize();
++    m_memory_system->finalize();
++    m_finalized = true;
++  }
++
++  nb::dict get_stats() {
++    m_frontend->update_stats_recursive();
++    m_memory_system->update_stats_recursive();
++    ConfigNode::Map root;
++    root["frontend"] = m_frontend->collect_stats();
++    root["memory_system"] = m_memory_system->collect_stats();
++    return nb::cast<nb::dict>(confignode_to_py(ConfigNode(std::move(root))));
++  }
++};
++
+ // ---- nanobind module ----
+ 
+ NB_MODULE(_ramulator, m) {
+@@ -106,4 +201,17 @@ NB_MODULE(_ramulator, m) {
+       .def("finalize", &Simulation::finalize, "Finalize the simulation and flush final outputs.")
+       .def("get_stats", &Simulation::get_stats, "Update derived stats and return them as a dict.")
+       .def("get_stats_yaml", &Simulation::get_stats_yaml, "Update derived stats and return them as a YAML string.");
++
++  nb::class_<StepSimulation>(m, "StepSimulation")
++      .def(nb::init<nb::dict>(), nb::arg("config"),
++           "Create an externally driven simulation (frontend must be External).")
++      .def("send", &StepSimulation::send, nb::arg("addr"), nb::arg("is_write"), nb::arg("tag"),
++           nb::arg("size_bytes") = 0, "Offer one request; returns True if the memory system accepted it.")
++      .def("tick", &StepSimulation::tick, nb::arg("n") = 1, "Advance the memory system by n cycles.")
++      .def_prop_ro("clk", &StepSimulation::clk, "Memory cycles ticked so far.")
++      .def("num_completed", &StepSimulation::num_completed, "Completions not yet popped.")
++      .def("pop_completions", &StepSimulation::pop_completions,
++           "(tags, completion cycles) of requests completed since the last call.")
++      .def("finalize", &StepSimulation::finalize, "Finalize the simulation.")
++      .def("get_stats", &StepSimulation::get_stats, "Update derived stats and return them as a dict.");
+ }
