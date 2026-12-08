@@ -57,7 +57,7 @@ class TraceConfig:
     base_addr: int = 0
     align: int = 4096                    # alignment of every region
     max_addr: Optional[int] = None       # wrap addresses into [base_addr, max_addr) (memory capacity)
-    layers: Optional[int] = None         # unroll only the first N iterations of each Repeat block
+    layers: Optional[int] = None         # unroll only the first N iterations of each Repeat block (None: all)
     include_activations: bool = True     # emit activation reads/writes (Input_a / Output)
     attn_scores_on_chip: bool = True     # Logit output / Attend input stay on chip
     kv_writeback: bool = True            # write new tokens' K/V into the cache
@@ -210,6 +210,9 @@ class MemoryTraceGenerator:
         self._rng = np.random.default_rng(self.cfg.seed)
         self._cols = {k: _col(self.df, k) for k in
                       ("Input_a", "Input_w", "Output", "Latency", "Compute time")}
+        # layers_total: iterations of the outer (decoder) Repeat block, 0 if the model has none;
+        # layers_traced: how many of them are unrolled (``TraceConfig.layers``; None = all)
+        self.layers_total = self.layers_traced = 0
         self.unrolled, self.scale_factor = self._unroll()
         self.ops: List[OpAccess] = []
         self._build()
@@ -235,6 +238,7 @@ class MemoryTraceGenerator:
                     keep = n if (self.cfg.layers is None or not outer) else min(n, self.cfg.layers)
                     if outer:
                         scale = n / keep
+                        self.layers_total, self.layers_traced = n, keep
                     for k in range(keep):
                         walk(i + 1, j - 1, k if outer else layer, False)
                     i = j

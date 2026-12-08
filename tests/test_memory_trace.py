@@ -35,6 +35,23 @@ def test_unroll_and_layers():
     assert len(g.ops) == 5 and g.scale_factor == 4
 
 
+def test_layers_switch():
+    """--layers: 1 (single layer), N (first N), 'all' (every layer); bad values are rejected."""
+    import argparse
+    from GenZ.memory_trace.__main__ import _layers_arg
+    assert _layers_arg("1") == 1 and _layers_arg("3") == 3
+    assert _layers_arg("all") is None and _layers_arg("ALL") is None
+    for bad in ("0", "-2", "two", ""):
+        with pytest.raises(argparse.ArgumentTypeError):
+            _layers_arg(bad)
+    df, _ = toy_decode_df(layers=4)
+    for arg, traced, scale in (("1", 1, 4), ("3", 3, 4 / 3), ("all", 4, 1), ("9", 4, 1)):
+        g = MemoryTraceGenerator(df, TraceConfig(layers=_layers_arg(arg)))
+        assert (g.layers_total, g.layers_traced, g.scale_factor) == (4, traced, scale)
+        assert len(g.ops) == traced * 5
+        assert sorted({o.layer for o in g.ops}) == list(range(traced))
+
+
 def test_kv_read_and_append():
     df, kv = toy_decode_df()
     s = MemoryTraceGenerator(df, TraceConfig(include_activations=False)).summary()

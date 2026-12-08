@@ -51,6 +51,19 @@ def _model_df(a):
     return out["model_df"], out["Latency"]
 
 
+def _layers_arg(s: str):
+    """``--layers``: a positive layer count, or ``all`` (returned as None: no limit)."""
+    if s.strip().lower() == "all":
+        return None
+    try:
+        n = int(s)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"expected a positive number of layers or 'all', got {s!r}")
+    return n
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="python -m GenZ.memory_trace", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -70,7 +83,9 @@ def main(argv=None):
     t = p.add_argument_group("trace")
     t.add_argument("-o", "--output", default="genz.trace")
     t.add_argument("--format", choices=["loadstore", "simpleo3", "timed"], default="loadstore")
-    t.add_argument("--layers", type=int, default=None, help="unroll only the first N layers")
+    t.add_argument("--layers", type=_layers_arg, default=1, metavar="{N,all}",
+                   help="decoder layers to simulate: 1 for a single layer, N for the first N layers, or "
+                        "'all' for every layer (default: 1). Embedding and classifier are always included")
     t.add_argument("--line-bytes", type=int, default=64)
     t.add_argument("--max-addr", type=lambda s: int(s, 0), default=None, help="wrap addresses (memory capacity)")
     t.add_argument("--no-activations", action="store_true")
@@ -141,6 +156,8 @@ def main(argv=None):
     tot = gen.totals()
     if not timed_run:
         print(f"wrote {a.output} ({a.format}) in {time.time() - t0:.1f}s")
+    if gen.layers_total:
+        print(f"  layers traced      {gen.layers_traced} of {gen.layers_total}")
     print(f"  requests           {tot['requests']:,}" + (f"   (num_expected_insts {n:,})" if a.format == "simpleo3" else ""))
     print(f"  read / write       {tot['read_bytes'] / 2**20:,.1f} / {tot['write_bytes'] / 2**20:,.1f} MiB")
     print(f"  footprint          {tot['footprint_bytes'] / 2**30:,.2f} GiB "

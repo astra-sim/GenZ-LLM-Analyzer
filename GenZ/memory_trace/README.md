@@ -161,8 +161,11 @@ Llama-3.1-8B decode (batch 8, 2048 context, 1 layer), `H100_SXM`, 64-entry queue
   (`--scores-off-chip` sends them through DRAM).
 * **Embedding**: a gather of one table row per token (not GenZ's one-hot GEMM).
 * **Collectives** (`Sync`): no local DRAM traffic.
-* `--layers N` unrolls only the first N iterations of the decoder `Repeat` block;
-  ops outside it (embedding, classifier) are always included.
+* `--layers` picks the decoder layers to simulate: `--layers 1` for a single layer,
+  `--layers N` for the first N layers, or `--layers all` for every layer. The default is a single layer.
+  It unrolls that many iterations of the decoder `Repeat` block; ops outside it
+  (embedding, classifier) are always included. The summary prints `layers traced k of n`,
+  and `x<n/k> layers -> full model` when only part of the model is traced.
 
 ## Running with several channels
 
