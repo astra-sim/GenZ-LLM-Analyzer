@@ -82,7 +82,9 @@ speculative-decode functions and `get_inference_system`. When a function receive
 
 | File | Contents |
 |---|---|
-| `generator.py` | `MemoryTraceGenerator` and `TraceConfig`: unrolls `model_df` (including `Repeat` blocks) into per-operator address streams for weights, the KV cache (contiguous or paged) and activations. Writers produce LoadStore, SimpleO3 and timed traces, plus per-channel split traces |
+| `generator.py` | `MemoryTraceGenerator` and `TraceConfig`: unrolls `model_df` (including `Repeat` blocks) into per-operator address streams for weights, the KV cache (see [KV cache addresses](#kv-cache-addresses)) and activations. Writers produce LoadStore, SimpleO3 and timed traces, plus per-channel split traces |
+| `kv_address.py` | `KVBlockConfig` and `KVCacheAddressGenerator`: the KV cache as fixed-size blocks, placed in read order (`stream`) or at random (`random`) |
+| `kv_trace.py` | Standalone KV-cache trace, without GenZ: `python -m GenZ.memory_trace.kv_trace` |
 | `ramulator_runner.py` | `DRAM_PRESETS`, `RamulatorConfig`, `build_memory_system()`, `run_trace()` and `run_channels()`, which simulates channels independently in parallel worker processes. Also registers custom HBM3 data rates, such as `HBM3_5234Mbps` |
 | `ramulator_engine.py` | `RamulatorMemoryModel`, the backend of `memory_engine="ramulator"`. Operators larger than `sample_bytes` (128 MiB) are simulated proportionally scaled down and the time scaled back up. Results are cached per process |
 | `__main__.py` | Command line: `python -m GenZ.memory_trace --model ... --phase decode --run --dram H100_SXM` |
@@ -91,12 +93,79 @@ speculative-decode functions and `get_inference_system`. When a function receive
 | `README.md` | Usage of the trace generator and runner, trace formats, and future work on GPU L1/L2 caches |
 | `ANALYSIS.md` | ECHELON vs Ramulator bandwidth analysis |
 
-Tests: `tests/test_memory_trace.py` (12 tests, including the switch and the timed queue).
+Tests: `tests/test_memory_trace.py` (17 tests, including the switch, the timed queue, layer selection and the KV layouts).
 
 `third_party/patches/ramulator2-step-simulation.patch` adds `StepSimulation` to Ramulator's Python
 bindings (`src/ramulator/python/bindings.cpp`): an externally driven simulation (send one request,
 tick, collect completion cycles) used by `timed_driver.py`. The submodule stays at upstream; the
 build script applies the patch.
+
+### Choosing the layers to simulate
+
+`--layers` sets how many decoder layers are traced. Operators outside the decoder block
+(embedding, classifier) are always included.
+
+| Value | Layers traced |
+|---|---|
+| `--layers 1` (default) | A single layer |
+| `--layers N` | The first N layers |
+| `--layers all` | Every layer |
+
+```bash
+python -m GenZ.memory_trace --phase decode --batch 8 --input-tokens 2048 --layers 2 \
+    --format timed --run --dram H100_SXM --queue-size 256
+```
+
+From Python, use `TraceConfig(layers=N)`; there the default, `None`, traces every layer.
+
+Llama-3.1-8B decode (batch 8, 2048 context), `H100_SXM`, timed, `--queue-size 256`:
+
+| `--layers` | Requests | GenZ time | DRAM time |
+|---|---|---|---|
+| 1 | 24.3M | 426.4 µs | 502.1 µs |
+| 2 | 32.2M | 564.5 µs | 664.7 µs |
+| all (32) | 268.8M | 4,705.7 µs | 5,547.5 µs |
+
+- **Estimating the full model.** The layers of this model cost the same, so two short runs are
+  enough: `run(1) + (n_layers - 1) x (run(2) - run(1))` = 502.1 + 31 x 162.6 = 5,543 µs, against
+  5,547.5 µs measured. Do not use the summary's `x32 layers -> full model` scale here: it
+  counts the classifier 32 times.
+- **Cost of `all`.** That run took 3.6 min and 24 GB of RAM with `--no-request-log`.
+
+### KV cache addresses
+
+`--kv-layout` sets where each layer's K and V tensors sit in memory. Weights are always linear.
+
+| `--kv-layout` | Placement |
+|---|---|
+| `contiguous` (default) | `[B][Hkv][tokens][D]`, one row of tokens per (sequence, head) |
+| `stream` | Blocks of `--kv-block-tokens` tokens (default 16), in read order |
+| `random` (or `paged`) | The same blocks, randomly permuted (`--seed`), as a paged allocator leaves them |
+
+`stream` and `random` read the blocks in the same order; only their addresses differ. The K and V
+of a layer share one block table, as in vLLM.
+
+```bash
+python -m GenZ.memory_trace --phase decode --batch 8 --input-tokens 2048 --layers 1 \
+    --kv-layout random --kv-block-tokens 16 --seed 0 --format timed --run --dram H100_SXM
+
+# KV cache only, without GenZ
+python -m GenZ.memory_trace.kv_trace --batch 8 --kv-heads 8 --head-dim 128 --tokens 2048 \
+    --block-tokens 16 --pattern random -o kv.trace
+```
+
+Effect on the 1-layer decode step above:
+
+| `--kv-layout` | Block | DRAM time | Row hit / conflict |
+|---|---|---|---|
+| `contiguous` | n/a | 502.1 µs | 93.6% / 3.7% |
+| `stream` | 16 tokens (32 KiB) | 502.1 µs | 93.6% / 3.7% |
+| `random` | 16 tokens (32 KiB) | 500.8 µs | 93.1% / 4.2% |
+| `stream` | 1 token (2 KiB) | 502.2 µs | 93.6% / 3.7% |
+| `random` | 1 token (2 KiB) | 504.9 µs | 90.3% / 7.0% |
+
+Random placement changes this step by under 1%, because the KV cache is only 64 MiB of a 1.45 GiB
+footprint.
 
 ### DRAM presets
 
@@ -178,8 +247,8 @@ analysis, including why prefill bandwidth is not directly comparable.
 
 - Every off-chip access goes to DRAM. GPU L1/L2 caches are not modelled; the steps to add
   them are listed as future work in `GenZ/memory_trace/README.md`.
-- In the switch, each tensor is one contiguous region; per-head KV layout is not modelled.
-  The standalone trace generator does model it.
+- In the switch, each tensor is one contiguous region; `--layers` and `--kv-layout` apply only
+  to the standalone trace generator.
 - Operators are simulated one at a time, so overlap between operators is not modelled.
 - Channels are simulated independently. Ramulator's single in-order `LoadStoreTrace` issuer
   stalls every channel when one queue is full, which reaches only 41% of peak on 64 channels.
