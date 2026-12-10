@@ -4,3 +4,4 @@ venv
 *.egg-info/
 dist/
 .DS_Store
+third_party/.build-logs/
