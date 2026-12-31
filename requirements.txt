@@ -12,4 +12,5 @@ pandas>=2.2.1
 pillow
 ipywidgets
 Jinja2
+pyyaml
 genz-llm

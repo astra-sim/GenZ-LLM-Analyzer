@@ -134,8 +134,14 @@ class Operator(object):
         sz_list = self.get_operators_size(system)
         loc_list = self.get_loc_list()
         memory_time = 0
+        use_ramulator = getattr(system, 'memory_engine', 'GenZ').lower() == 'ramulator'
+        if use_ramulator:
+            ## Off-chip tensors: Ramulator 2 DRAM simulation of this operator's traffic.
+            memory_time += system._memory_model.memory_time(self, system)
         ## Assume infinite memory
         for tensor_sz, loc in zip(sz_list, loc_list):
+            if loc == 'off' and use_ramulator:
+                continue
             if loc == 'off':
                 bw = system.offchip_mem_bw
             elif loc == 'on':
@@ -267,7 +273,9 @@ class Operator(object):
         compute_time /= system.compute_efficiency
         compute_efficiency = system.compute_efficiency
 
-        memory_time = self.get_memory_time(system=system) / system.memory_efficiency
+        memory_time = self.get_memory_time(system=system)
+        if getattr(system, 'memory_engine', 'GenZ').lower() != 'ramulator':
+            memory_time /= system.memory_efficiency     ## Ramulator models DRAM efficiency itself
 
         comm_time = self.get_communication_time(system=system) / system.comm_efficiency
 

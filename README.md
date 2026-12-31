@@ -81,7 +81,8 @@ pip install genz-llm
 ```
 
 The PyPI release lags behind this repository. To build from source (this repo
-includes the `aiconfigurator` submodule, used for the ASTRA-sim backend):
+includes the `aiconfigurator` submodule, used for the ASTRA-sim backend, and the
+`third_party/ramulator2` submodule, used for the optional Ramulator 2 memory model):
 
 ```sh
 # 1. Install Git LFS (required by the aiconfigurator submodule)
@@ -102,6 +103,11 @@ conda activate genz_env
 pip install -r requirements.txt
 pip install -e .
 pip install -e GenZ/aiconfigurator
+
+# 5. Optional: build Ramulator 2 now (needs cmake and g++ >= 12 or clang++ >= 16).
+#    Otherwise GenZ builds it automatically the first time memory_engine="ramulator"
+#    is used. See README_Ramulator.md.
+scripts/build_ramulator.sh
 ```
 
 ## Examples

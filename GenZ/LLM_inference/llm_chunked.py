@@ -19,13 +19,15 @@ def chunked_modeling(model = 'BERT',
     expert_parallel = 1,
     collective_strategy='GenZ', network_config=None,
     parallelism_hierarchy = "TP{1}_EP{1}_PP{1}",
-    model_offload = False, ceff = None, meff = None):
+    model_offload = False,
+    memory_engine = None, ramulator_config = None, ceff = None, meff = None):
 
     ##################################################################################################
     ### System Declaration
     ##################################################################################################
 
-    system = get_inference_system(system_name = system_name, bits = bits, ceff=system_eff , meff=system_eff,
+    system = get_inference_system(memory_engine=memory_engine, ramulator_config=ramulator_config,
+                                system_name = system_name, bits = bits, ceff=system_eff , meff=system_eff,
                                 network_config=network_config, 
                                 collective_strategy=collective_strategy, 
                                 parallelism_hierarchy=parallelism_hierarchy )

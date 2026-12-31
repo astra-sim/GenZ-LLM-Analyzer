@@ -20,7 +20,8 @@ def spec_prefill_modeling(model = 'meta-llama/Llama-3.1-70B', draft_model = 'met
     expert_parallel = 1,
     collective_strategy='GenZ', network_config=None,
     parallelism_hierarchy = "TP{1}_EP{1}_PP{1}",
-    model_offload = False, ceff = None, meff = None):
+    model_offload = False,
+    memory_engine = None, ramulator_config = None, ceff = None, meff = None):
 
     if pipeline_parallel > 1:
         ub = max(batch_size // pipeline_parallel, 1)
@@ -33,7 +34,8 @@ def spec_prefill_modeling(model = 'meta-llama/Llama-3.1-70B', draft_model = 'met
     ### System Declaration
     ##################################################################################################
 
-    system = get_inference_system(system_name = system_name, bits = bits, ceff=system_eff , meff=system_eff,
+    system = get_inference_system(memory_engine=memory_engine, ramulator_config=ramulator_config,
+                                system_name = system_name, bits = bits, ceff=system_eff , meff=system_eff,
                                 network_config=network_config, 
                                 collective_strategy=collective_strategy, 
                                 parallelism_hierarchy=parallelism_hierarchy )
@@ -174,7 +176,8 @@ def spec_decode_modeling(model = 'meta-llama/Llama-3.1-70B', draft_model = 'meta
     expert_parallel = 1,
     collective_strategy='GenZ', network_config=None,
     parallelism_hierarchy = "TP{1}_EP{1}_PP{1}",
-    model_offload = False, ceff = None, meff = None,
+    model_offload = False,
+    memory_engine = None, ramulator_config = None, ceff = None, meff = None,
     draft_system_config = None
     ):
 
@@ -191,7 +194,8 @@ def spec_decode_modeling(model = 'meta-llama/Llama-3.1-70B', draft_model = 'meta
     ### System Declaration
     ##################################################################################################
 
-    system = get_inference_system(system_name = system_name, bits = bits, ceff=system_eff , meff=system_eff,
+    system = get_inference_system(memory_engine=memory_engine, ramulator_config=ramulator_config,
+                                system_name = system_name, bits = bits, ceff=system_eff , meff=system_eff,
                                 network_config=network_config, 
                                 collective_strategy=collective_strategy, 
                                 parallelism_hierarchy=parallelism_hierarchy )

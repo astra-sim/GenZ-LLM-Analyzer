@@ -33,6 +33,7 @@ dependencies = [
     "seaborn",
     "plotnine",
     "Jinja2",
+    "pyyaml",
 ]
 
 [project.urls]
@@ -47,6 +48,7 @@ include = [
     "GenZ.Models*",
     "GenZ.Astra_sim",
     "GenZ.utils",
+    "GenZ.memory_trace",
     "Systems*"]
 exclude = [
     ".gitattributes",
